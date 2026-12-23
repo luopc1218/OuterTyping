@@ -1,17 +1,24 @@
 use crate::clipboard::set_clipboard_text;
 use crate::config::{parse_hotkey, Config, SendMode};
-use crate::input::{send_ctrl_v, send_enter, send_unicode_text, switch_window_ime_to_english};
+use crate::input::{
+    send_ctrl_v, send_enter, send_unicode_text, switch_window_ime_to_chinese,
+    switch_window_ime_to_english, wait_modifiers_released,
+};
+use crate::system::{is_autostart_enabled, relaunch_as_admin, set_autostart};
 use crate::tray::{
-    add_tray_icon, create_tray_icon, remove_tray_icon, show_context_menu, IDM_EXIT,
-    IDM_MODE_COPY_ONLY, IDM_MODE_PASTE, IDM_MODE_UNICODE, IDM_OPEN_CONFIG, IDM_SHOW,
-    IDM_TOGGLE_AUTO_ENTER, IDM_TOGGLE_SWITCH_EN, WM_TRAYICON,
+    add_tray_icon, create_tray_icon, remove_tray_icon, show_context_menu, show_tray_balloon,
+    update_tray_tip, IDM_EXIT, IDM_MODE_COPY_ONLY, IDM_MODE_PASTE, IDM_MODE_UNICODE,
+    IDM_OPEN_CONFIG, IDM_RELOAD_CONFIG, IDM_RESET_POSITION, IDM_RESTART_ADMIN, IDM_SHOW,
+    IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_AUTO_ENTER, IDM_TOGGLE_SWITCH_EN, IDM_TOGGLE_SWITCH_ZH,
+    WM_TRAYICON,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -19,55 +26,64 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, RoundRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD,
-    HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, RoundRect,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_RETURN, VK_UP,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, BS_OWNERDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU,
-    HWND_TOPMOST, IDC_ARROW, MSG, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WNDCLASSEXW, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BS_OWNERDRAW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    LWA_ALPHA, MSG, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM,
+    WM_EXITSIZEMOVE, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const HOTKEY_ID: i32 = 1;
 const ID_EDIT: usize = 2001;
 const ID_BTN_SEND: usize = 2002;
 const EDIT_SUBCLASS_ID: usize = 1;
+const BTN_SUBCLASS_ID: usize = 2;
 
 const WM_SUBMIT_INPUT: u32 = WM_APP + 10;
 const WM_CANCEL_INPUT: u32 = WM_APP + 11;
 const WM_HISTORY_PREV: u32 = WM_APP + 12;
 const WM_HISTORY_NEXT: u32 = WM_APP + 13;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+static IME_COMPOSING: AtomicBool = AtomicBool::new(false);
+static BTN_HOVERED: AtomicBool = AtomicBool::new(false);
 
 // Theme colors (COLORREF is 0x00BBGGRR)
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const BG_COLOR: COLORREF = rgb(27, 29, 36);
-const BORDER_COLOR: COLORREF = rgb(62, 68, 86);
-const TEXT_COLOR: COLORREF = rgb(242, 244, 248);
+const BG_COLOR: COLORREF = rgb(26, 28, 36);
+const BORDER_COLOR: COLORREF = rgb(66, 73, 94);
+const TEXT_COLOR: COLORREF = rgb(244, 246, 250);
 const ACCENT_COLOR: COLORREF = rgb(91, 124, 250);
-const ACCENT_ACTIVE_COLOR: COLORREF = rgb(73, 104, 232);
-const PILL_BG_COLOR: COLORREF = rgb(40, 44, 56);
-const PILL_TEXT_COLOR: COLORREF = rgb(164, 174, 200);
+const ACCENT_HOVER_COLOR: COLORREF = rgb(112, 141, 255);
+const ACCENT_ACTIVE_COLOR: COLORREF = rgb(71, 102, 230);
+const PILL_BG_COLOR: COLORREF = rgb(40, 44, 58);
+const PILL_TEXT_COLOR: COLORREF = rgb(168, 178, 206);
 
 pub struct AppState {
     pub cfg: Config,
@@ -77,6 +93,7 @@ pub struct AppState {
     pub tray_icon: Option<HICON>,
     pub prev_game_hwnd: HWND,
     pub visible: bool,
+    pub current_dpi: u32,
     pub bg_brush: HBRUSH,
     pub edit_font: HFONT,
     pub ui_font: HFONT,
@@ -91,6 +108,10 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 fn scale_dpi(val: i32, dpi: u32) -> i32 {
     (val * dpi as i32 + 48) / 96
+}
+
+fn point_in_rect(x: i32, y: i32, r: RECT) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
 fn apply_win11_dwm_style(hwnd: HWND) {
@@ -118,6 +139,9 @@ fn apply_win11_dwm_style(hwnd: HWND) {
             &backdrop as *const _ as *const c_void,
             size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
+
+        // Subtle dark-glass translucency (95% opacity) compatible with both Win10 and Win11
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA);
     }
 }
 
@@ -140,6 +164,33 @@ fn create_font(height: i32, weight: i32) -> HFONT {
             w!("Microsoft YaHei UI"),
         )
     }
+}
+
+fn ensure_dpi_fonts(state: &mut AppState, dpi: u32) {
+    if state.current_dpi == dpi {
+        return;
+    }
+    state.current_dpi = dpi;
+    let new_edit_font = create_font(scale_dpi(20, dpi), FW_NORMAL.0 as i32);
+    let new_ui_font = create_font(scale_dpi(13, dpi), FW_SEMIBOLD.0 as i32);
+    unsafe {
+        let _ = SendMessageW(
+            state.edit_hwnd,
+            WM_SETFONT,
+            WPARAM(new_edit_font.0 as usize),
+            LPARAM(1),
+        );
+        let _ = SendMessageW(
+            state.btn_hwnd,
+            WM_SETFONT,
+            WPARAM(new_ui_font.0 as usize),
+            LPARAM(1),
+        );
+        let _ = DeleteObject(state.edit_font);
+        let _ = DeleteObject(state.ui_font);
+    }
+    state.edit_font = new_edit_font;
+    state.ui_font = new_ui_font;
 }
 
 fn force_foreground(target: HWND) {
@@ -171,6 +222,7 @@ fn layout_controls(state: &mut AppState) {
     unsafe {
         let dpi = GetDpiForWindow(state.hwnd);
         let dpi = if dpi == 0 { 96 } else { dpi };
+        ensure_dpi_fonts(state, dpi);
 
         let mut rc = RECT::default();
         let _ = GetClientRect(state.hwnd, &mut rc);
@@ -208,7 +260,7 @@ fn layout_controls(state: &mut AppState) {
             edit_y,
             edit_w,
             edit_h,
-            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            SWP_NOZORDER,
         );
         let _ = SetWindowPos(
             state.btn_hwnd,
@@ -217,8 +269,36 @@ fn layout_controls(state: &mut AppState) {
             btn_y,
             btn_w,
             btn_h,
-            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            SWP_NOZORDER,
         );
+    }
+}
+
+fn resolve_window_position(state: &AppState, bar_w: i32, bar_h: i32) -> (i32, i32) {
+    unsafe {
+        // Use saved dragged position if it still lands on an active monitor
+        if let (Some(px), Some(py)) = (state.cfg.pos_x, state.cfg.pos_y) {
+            let center = POINT {
+                x: px + bar_w / 2,
+                y: py + bar_h / 2,
+            };
+            if !MonitorFromPoint(center, MONITOR_DEFAULTTONULL).is_invalid() {
+                return (px, py);
+            }
+        }
+
+        // Default: centered horizontally, lower-middle vertically on the game's monitor
+        let monitor = MonitorFromWindow(state.prev_game_hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut mi);
+        let work = mi.rcWork;
+
+        let x = work.left + ((work.right - work.left) - bar_w) / 2;
+        let y = work.top + ((work.bottom - work.top) * 62) / 100 - bar_h / 2;
+        (x, y)
     }
 }
 
@@ -231,22 +311,11 @@ fn show_overlay(state: &mut AppState) {
             }
         }
 
-        // Position centered horizontally, lower-middle vertically on the game's monitor
-        let monitor = MonitorFromWindow(state.prev_game_hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(monitor, &mut mi);
-        let work = mi.rcWork;
-
         let dpi = GetDpiForWindow(state.hwnd);
         let dpi = if dpi == 0 { 96 } else { dpi };
         let bar_w = scale_dpi(state.cfg.width, dpi);
         let bar_h = scale_dpi(state.cfg.height, dpi);
-
-        let x = work.left + ((work.right - work.left) - bar_w) / 2;
-        let y = work.top + ((work.bottom - work.top) * 62) / 100 - bar_h / 2;
+        let (x, y) = resolve_window_position(state, bar_w, bar_h);
 
         let _ = SetWindowPos(state.hwnd, HWND_TOPMOST, x, y, bar_w, bar_h, SWP_SHOWWINDOW);
         layout_controls(state);
@@ -254,11 +323,17 @@ fn show_overlay(state: &mut AppState) {
         let empty = to_wide("");
         let _ = SetWindowTextW(state.edit_hwnd, PCWSTR(empty.as_ptr()));
         state.history_idx = None;
+        IME_COMPOSING.store(false, Ordering::SeqCst);
         state.visible = true;
 
         let _ = ShowWindow(state.hwnd, SW_SHOW);
         force_foreground(state.hwnd);
         let _ = SetFocus(state.edit_hwnd);
+
+        if state.cfg.switch_zh_on_open {
+            switch_window_ime_to_chinese(state.edit_hwnd);
+        }
+
         let _ = InvalidateRect(state.hwnd, None, true);
     }
 }
@@ -268,6 +343,8 @@ fn hide_overlay(state: &mut AppState, restore_game_focus: bool) {
         return;
     }
     state.visible = false;
+    IME_COMPOSING.store(false, Ordering::SeqCst);
+    BTN_HOVERED.store(false, Ordering::SeqCst);
     unsafe {
         let _ = ShowWindow(state.hwnd, SW_HIDE);
         if restore_game_focus && !state.prev_game_hwnd.0.is_null() {
@@ -304,7 +381,6 @@ fn submit_input(state: &mut AppState) {
         return;
     }
 
-    // Record in history (deduplicate consecutive identical entries)
     if state.history.last().map(String::as_str) != Some(text.as_str()) {
         state.history.push(text.clone());
         if state.history.len() > 30 {
@@ -313,7 +389,7 @@ fn submit_input(state: &mut AppState) {
     }
     state.history_idx = None;
 
-    // 1. Always copy to clipboard first (and keep it there as a fallback)
+    // 1. Always copy to clipboard first and preserve it as a fallback
     let _ = set_clipboard_text(state.hwnd, &text);
 
     // 2. Hide overlay and restore focus to the game
@@ -325,7 +401,7 @@ fn submit_input(state: &mut AppState) {
         switch_window_ime_to_english(game_hwnd);
     }
 
-    // 4. Execute selected delivery strategy after brief focus-settle delay
+    // 4. Execute selected delivery strategy after focus-settle & modifier-release wait
     let mode = state.cfg.send_mode;
     let paste_delay = state.cfg.paste_delay_ms;
     let key_interval = state.cfg.key_interval_ms;
@@ -339,6 +415,7 @@ fn submit_input(state: &mut AppState) {
 
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(paste_delay));
+        wait_modifiers_released(150);
         match mode {
             SendMode::Paste => send_ctrl_v(key_interval),
             SendMode::UnicodeType => send_unicode_text(&text, uni_delay),
@@ -360,6 +437,37 @@ fn cycle_send_mode(state: &mut AppState) {
     let _ = state.cfg.save();
     unsafe {
         let _ = InvalidateRect(state.hwnd, None, true);
+    }
+}
+
+fn register_configured_hotkey(hwnd: HWND, hotkey: &str) -> bool {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+        let (mods, vk) = parse_hotkey(hotkey);
+        RegisterHotKey(hwnd, HOTKEY_ID, mods, vk).is_ok()
+    }
+}
+
+fn reload_config(state: &mut AppState) {
+    let new_cfg = Config::load_or_create();
+    let ok = register_configured_hotkey(state.hwnd, &new_cfg.hotkey);
+    update_tray_tip(state.hwnd, &new_cfg.hotkey);
+    state.cfg = new_cfg;
+    unsafe {
+        let _ = InvalidateRect(state.hwnd, None, true);
+    }
+    if ok {
+        show_tray_balloon(
+            state.hwnd,
+            "OuterTyping 配置已重载",
+            &format!("当前热键：{} · 模式：{}", state.cfg.hotkey, state.cfg.send_mode.badge_label()),
+        );
+    } else {
+        show_tray_balloon(
+            state.hwnd,
+            "热键注册冲突",
+            &format!("热键 {} 已被其他程序占用，请在 config.toml 中更换。", state.cfg.hotkey),
+        );
     }
 }
 
@@ -407,23 +515,33 @@ unsafe extern "system" fn edit_subclass_proc(
 ) -> LRESULT {
     let parent = HWND(ref_data as *mut c_void);
     match msg {
+        WM_IME_STARTCOMPOSITION => {
+            IME_COMPOSING.store(true, Ordering::SeqCst);
+        }
+        WM_IME_ENDCOMPOSITION => {
+            IME_COMPOSING.store(false, Ordering::SeqCst);
+        }
         WM_KEYDOWN => {
+            // Do not hijack Enter/Esc/Up/Down while the Chinese IME candidate box is active
+            let composing = IME_COMPOSING.load(Ordering::SeqCst);
             let vk = wparam.0 as u16;
-            if vk == VK_RETURN.0 {
-                let _ = PostMessageW(parent, WM_SUBMIT_INPUT, WPARAM(0), LPARAM(0));
-                return LRESULT(0);
-            }
-            if vk == VK_ESCAPE.0 {
-                let _ = PostMessageW(parent, WM_CANCEL_INPUT, WPARAM(0), LPARAM(0));
-                return LRESULT(0);
-            }
-            if vk == VK_UP.0 {
-                let _ = PostMessageW(parent, WM_HISTORY_PREV, WPARAM(0), LPARAM(0));
-                return LRESULT(0);
-            }
-            if vk == VK_DOWN.0 {
-                let _ = PostMessageW(parent, WM_HISTORY_NEXT, WPARAM(0), LPARAM(0));
-                return LRESULT(0);
+            if !composing {
+                if vk == VK_RETURN.0 {
+                    let _ = PostMessageW(parent, WM_SUBMIT_INPUT, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                if vk == VK_ESCAPE.0 {
+                    let _ = PostMessageW(parent, WM_CANCEL_INPUT, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                if vk == VK_UP.0 {
+                    let _ = PostMessageW(parent, WM_HISTORY_PREV, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                if vk == VK_DOWN.0 {
+                    let _ = PostMessageW(parent, WM_HISTORY_NEXT, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
             }
             if vk == b'A' as u16 && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
                 let _ = SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
@@ -431,9 +549,46 @@ unsafe extern "system" fn edit_subclass_proc(
             }
         }
         WM_CHAR => {
-            // Suppress system beep for Enter, Esc, and Ctrl+A
-            if wparam.0 == 0x0D || wparam.0 == 0x1B || wparam.0 == 0x01 {
+            if !IME_COMPOSING.load(Ordering::SeqCst)
+                && (wparam.0 == 0x0D || wparam.0 == 0x1B || wparam.0 == 0x01)
+            {
                 return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn btn_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            if !BTN_HOVERED.swap(true, Ordering::SeqCst) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        WM_MOUSELEAVE => {
+            BTN_HOVERED.store(false, Ordering::SeqCst);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        WM_SETCURSOR => {
+            if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(hand);
+                return LRESULT(1);
             }
         }
         _ => {}
@@ -459,10 +614,9 @@ unsafe fn paint_window(hwnd: HWND, state: &AppState) {
     let dpi = GetDpiForWindow(hwnd);
     let dpi = if dpi == 0 { 96 } else { dpi };
 
-    // Fill background
     FillRect(hdc, &rc, state.bg_brush);
 
-    // Subtle 1px border
+    // Subtle 1px rounded border
     let border_pen = CreatePen(PS_SOLID, 1, BORDER_COLOR);
     let old_pen = SelectObject(hdc, border_pen);
     let old_brush = SelectObject(hdc, state.bg_brush);
@@ -479,7 +633,7 @@ unsafe fn paint_window(hwnd: HWND, state: &AppState) {
     SelectObject(hdc, old_brush);
     let _ = DeleteObject(border_pen);
 
-    // Left accent bar
+    // Left accent bar (also acts as visual drag handle)
     let accent_brush = CreateSolidBrush(ACCENT_COLOR);
     let accent_pen = CreatePen(PS_SOLID, 1, ACCENT_COLOR);
     let old_p = SelectObject(hdc, accent_pen);
@@ -543,12 +697,14 @@ unsafe fn draw_send_button(dis: &DRAWITEMSTRUCT, state: &AppState) {
     let dpi = GetDpiForWindow(state.hwnd);
     let dpi = if dpi == 0 { 96 } else { dpi };
 
-    // Clear corners with window background
     FillRect(hdc, &rc, state.bg_brush);
 
-    let is_pressed = (dis.itemState.0 & 0x0001) != 0; // ODS_SELECTED
+    let is_pressed = (dis.itemState.0 & 0x0001) != 0;
+    let is_hovered = BTN_HOVERED.load(Ordering::SeqCst);
     let color = if is_pressed {
         ACCENT_ACTIVE_COLOR
+    } else if is_hovered {
+        ACCENT_HOVER_COLOR
     } else {
         ACCENT_COLOR
     };
@@ -625,19 +781,46 @@ unsafe extern "system" fn wnd_proc(
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 if let Some(state) = get_state(hwnd) {
-                    // Clicking outside closes the bar cleanly without stealing focus back
                     hide_overlay(state, false);
                 }
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if let Some(state) = get_state(hwnd) {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                    if point_in_rect(pt.x, pt.y, state.pill_rect) {
+                        if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                            SetCursor(hand);
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_LBUTTONDOWN => {
             if let Some(state) = get_state(hwnd) {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let pr = state.pill_rect;
-                if x >= pr.left && x <= pr.right && y >= pr.top && y <= pr.bottom {
+                if point_in_rect(x, y, state.pill_rect) {
                     cycle_send_mode(state);
+                } else {
+                    // Drag bar to reposition anywhere on screen
+                    let _ = ReleaseCapture();
+                    let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            if let Some(state) = get_state(hwnd) {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    state.cfg.pos_x = Some(rc.left);
+                    state.cfg.pos_y = Some(rc.top);
+                    let _ = state.cfg.save();
                 }
             }
             LRESULT(0)
@@ -704,11 +887,31 @@ unsafe extern "system" fn wnd_proc(
                         state.cfg.auto_enter = !state.cfg.auto_enter;
                         let _ = state.cfg.save();
                     }
+                    IDM_TOGGLE_SWITCH_ZH => {
+                        state.cfg.switch_zh_on_open = !state.cfg.switch_zh_on_open;
+                        let _ = state.cfg.save();
+                    }
                     IDM_TOGGLE_SWITCH_EN => {
                         state.cfg.switch_en_on_close = !state.cfg.switch_en_on_close;
                         let _ = state.cfg.save();
                     }
+                    IDM_RESET_POSITION => {
+                        state.cfg.pos_x = None;
+                        state.cfg.pos_y = None;
+                        let _ = state.cfg.save();
+                        show_tray_balloon(hwnd, "OuterTyping", "输入框位置已重置为默认居中。");
+                    }
                     IDM_OPEN_CONFIG => open_config_file(),
+                    IDM_RELOAD_CONFIG => reload_config(state),
+                    IDM_TOGGLE_AUTOSTART => {
+                        let next = !is_autostart_enabled();
+                        let _ = set_autostart(next);
+                    }
+                    IDM_RESTART_ADMIN => {
+                        if relaunch_as_admin() {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
                     IDM_EXIT => {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -735,7 +938,7 @@ unsafe extern "system" fn wnd_proc(
 pub fn run_app(cfg: Config) {
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let class_name = w!("GameTypebarOverlayClass");
+        let class_name = w!("OuterTypingOverlayClass");
 
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -748,9 +951,9 @@ pub fn run_app(cfg: Config) {
         RegisterClassExW(&wc);
 
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class_name,
-            w!("Game Typebar"),
+            w!("OuterTyping"),
             WS_POPUP,
             0,
             0,
@@ -776,7 +979,7 @@ pub fn run_app(cfg: Config) {
             Default::default(),
             w!("EDIT"),
             w!(""),
-            WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             0,
             0,
             300,
@@ -807,7 +1010,7 @@ pub fn run_app(cfg: Config) {
             Default::default(),
             w!("BUTTON"),
             w!("发送"),
-            WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW as u32),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
             0,
             0,
             64,
@@ -819,14 +1022,20 @@ pub fn run_app(cfg: Config) {
         )
         .expect("Failed to create Send button");
         let _ = SendMessageW(btn_hwnd, WM_SETFONT, WPARAM(ui_font.0 as usize), LPARAM(1));
+        let _ = SetWindowSubclass(btn_hwnd, Some(btn_subclass_proc), BTN_SUBCLASS_ID, 0);
 
         let tray_icon = create_tray_icon();
         if let Some(icon) = tray_icon {
             add_tray_icon(hwnd, icon, &cfg.hotkey);
         }
 
-        let (mods, vk) = parse_hotkey(&cfg.hotkey);
-        let _ = RegisterHotKey(hwnd, HOTKEY_ID, mods, vk);
+        if !register_configured_hotkey(hwnd, &cfg.hotkey) {
+            show_tray_balloon(
+                hwnd,
+                "OuterTyping 热键冲突",
+                &format!("默认热键 {} 已被占用，请右键托盘打开 config.toml 修改。", cfg.hotkey),
+            );
+        }
 
         let state = Box::new(AppState {
             cfg,
@@ -836,6 +1045,7 @@ pub fn run_app(cfg: Config) {
             tray_icon,
             prev_game_hwnd: HWND(std::ptr::null_mut()),
             visible: false,
+            current_dpi: dpi,
             bg_brush,
             edit_font,
             ui_font,
@@ -853,7 +1063,6 @@ pub fn run_app(cfg: Config) {
             DispatchMessageW(&msg);
         }
 
-        // Clean up heap state on exit
         let _ = Box::from_raw(state_ptr);
     }
 }

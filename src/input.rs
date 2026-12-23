@@ -1,17 +1,19 @@
 use std::mem::size_of;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
-    VK_CONTROL, VK_RETURN, VK_V,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const WM_IME_CONTROL: u32 = 0x0283;
 const IMC_SETCONVERSIONMODE: usize = 0x0002;
+const IME_CMODE_ALPHANUMERIC: isize = 0x0000;
+const IME_CMODE_NATIVE: isize = 0x0001;
 
 fn make_scancode_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
@@ -36,6 +38,22 @@ fn make_scancode_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
 fn send_single(input: INPUT) {
     unsafe {
         let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
+/// Wait briefly for physical modifier keys (Alt/Ctrl/Shift/Win) to be released
+/// so simulated Ctrl+V does not accidentally become Alt+Ctrl+V.
+pub fn wait_modifiers_released(max_wait_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    let mods = [VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN];
+    while Instant::now() < deadline {
+        let any_down = mods
+            .iter()
+            .any(|vk| unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 });
+        if !any_down {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -99,14 +117,27 @@ pub fn send_unicode_text(text: &str, char_delay_ms: u64) {
 /// Politely ask a window's default IME to switch to alphanumeric (English) mode
 /// using standard Windows messaging (no memory access or DLL injection).
 pub fn switch_window_ime_to_english(hwnd: HWND) {
+    set_window_ime_mode(hwnd, IME_CMODE_ALPHANUMERIC);
+}
+
+/// Ask a window's default IME to switch to native (Chinese) conversion mode.
+pub fn switch_window_ime_to_chinese(hwnd: HWND) {
+    set_window_ime_mode(hwnd, IME_CMODE_NATIVE);
+}
+
+fn set_window_ime_mode(hwnd: HWND, mode: isize) {
     if hwnd.0.is_null() {
         return;
     }
     unsafe {
         let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
         if !ime_wnd.0.is_null() {
-            // Conversion mode 0 = IME_CMODE_ALPHANUMERIC (English)
-            let _ = PostMessageW(ime_wnd, WM_IME_CONTROL, WPARAM(IMC_SETCONVERSIONMODE), LPARAM(0));
+            let _ = PostMessageW(
+                ime_wnd,
+                WM_IME_CONTROL,
+                WPARAM(IMC_SETCONVERSIONMODE),
+                LPARAM(mode),
+            );
         }
     }
 }

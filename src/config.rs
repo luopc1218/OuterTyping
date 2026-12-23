@@ -31,12 +31,14 @@ impl SendMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Global hotkey to summon the input bar (e.g. "Alt+Enter", "Ctrl+~", "Alt+Space").
+    /// Global hotkey to summon the input bar (default "Alt+~" to avoid Alt+Enter fullscreen conflicts).
     pub hotkey: String,
     /// Strategy used after confirming input.
     pub send_mode: SendMode,
     /// Press Enter automatically after pasting / typing (ignored in CopyOnly mode).
     pub auto_enter: bool,
+    /// Switch the OuterTyping input box IME to Chinese when summoned.
+    pub switch_zh_on_open: bool,
     /// Switch target game window IME back to English when closing the bar.
     pub switch_en_on_close: bool,
     /// Delay (ms) after restoring game focus before sending Ctrl+V or Unicode keys.
@@ -51,14 +53,19 @@ pub struct Config {
     pub width: i32,
     /// Logical height (at 96 DPI) of the floating input bar.
     pub height: i32,
+    /// Remembered custom screen X coordinate (None = auto-centered on game monitor).
+    pub pos_x: Option<i32>,
+    /// Remembered custom screen Y coordinate (None = auto lower-middle on game monitor).
+    pub pos_y: Option<i32>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+Enter".to_string(),
+            hotkey: "Alt+~".to_string(),
             send_mode: SendMode::Paste,
             auto_enter: false,
+            switch_zh_on_open: true,
             switch_en_on_close: true,
             paste_delay_ms: 80,
             key_interval_ms: 15,
@@ -66,6 +73,8 @@ impl Default for Config {
             unicode_char_delay_ms: 8,
             width: 560,
             height: 56,
+            pos_x: None,
+            pos_y: None,
         }
     }
 }
@@ -82,7 +91,7 @@ impl Config {
             }
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
-            let dir = PathBuf::from(appdata).join("game-typebar");
+            let dir = PathBuf::from(appdata).join("OuterTyping");
             let _ = fs::create_dir_all(&dir);
             return dir.join("config.toml");
         }
@@ -107,15 +116,15 @@ impl Config {
             let _ = fs::create_dir_all(parent);
         }
         let body = toml::to_string_pretty(self).unwrap_or_default();
-        let header = "# Game Typebar 配置文件\n\
-# hotkey 示例: \"Alt+Enter\", \"Ctrl+~\", \"Alt+Space\", \"Ctrl+Shift+T\"\n\
+        let header = "# OuterTyping 配置文件\n\
+# hotkey 示例: \"Alt+~\", \"Ctrl+~\", \"Alt+Space\", \"Alt+T\", \"Ctrl+Shift+T\"\n\
 # send_mode 可选: \"paste\" (复制+Ctrl+V), \"copy_only\" (仅复制), \"unicode_type\" (逐字输入)\n\n";
         fs::write(path, format!("{header}{body}"))
     }
 }
 
 fn is_dir_writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(".game_typebar_write_probe");
+    let probe = dir.join(".outer_typing_write_probe");
     if fs::write(&probe, b"").is_ok() {
         let _ = fs::remove_file(&probe);
         true
@@ -125,7 +134,7 @@ fn is_dir_writable(dir: &std::path::Path) -> bool {
 }
 
 /// Parse a human-readable hotkey string into Win32 modifiers and virtual-key code.
-/// Falls back to Alt+Enter if the string is invalid.
+/// Falls back to Alt+~ if the string is invalid.
 pub fn parse_hotkey(spec: &str) -> (HOT_KEY_MODIFIERS, u32) {
     let mut mods = MOD_NOREPEAT;
     let mut vk: Option<u32> = None;
@@ -165,6 +174,6 @@ pub fn parse_hotkey(spec: &str) -> (HOT_KEY_MODIFIERS, u32) {
 
     match vk {
         Some(code) => (mods, code),
-        None => (MOD_ALT | MOD_NOREPEAT, VK_RETURN.0 as u32),
+        None => (MOD_ALT | MOD_NOREPEAT, VK_OEM_3.0 as u32),
     }
 }

@@ -7,6 +7,8 @@ mod config;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod system;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod ui;
@@ -22,7 +24,7 @@ fn main() {
 
     unsafe {
         // Ensure only one instance runs at a time
-        let _mutex = CreateMutexW(None, true, w!("Local\\GameTypebarSingleInstanceMutex"));
+        let _mutex = CreateMutexW(None, true, w!("Local\\OuterTypingSingleInstanceMutex"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
@@ -36,5 +38,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("game-typebar is a Windows-only application. Build with --target x86_64-pc-windows-msvc.");
+    eprintln!("OuterTyping is a Windows-only application. Build with --target x86_64-pc-windows-msvc.");
 }
